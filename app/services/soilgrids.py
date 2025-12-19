@@ -111,9 +111,43 @@ class SoilGridsService:
             "depths": mock_depths
         }
 
+    @retry(
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=2, max=10),
+        retry=retry_if_exception_type((httpx.TimeoutException, httpx.HTTPStatusError)),
+        reraise=True,
+    )
+    async def _fetch_classification(
+        self,
+        client: httpx.AsyncClient,
+        lat: float,
+        lon: float,
+    ) -> Optional[dict]:
+        """Fetch soil classification (WRB) from SoilGrids API."""
+        # Handle base_url structure (remove /properties/query part if present or just use base)
+        # base_url is ".../soilgrids/v2.0"
+        url = f"{self.base_url}/classification/query"
+        params = {
+            "lat": lat,
+            "lon": lon,
+        }
+        
+        response = await client.get(url, params=params)
+        response.raise_for_status()
+        return response.json()
+
+    def _generate_mock_classification(self) -> dict:
+        """Generate mock soil classification."""
+        classes = ["Cambisols", "Regosols", "Leptosols", "Luvisols", "Kastanozems"]
+        chosen = random.choice(classes)
+        return {
+            "wrb_class_name": chosen,
+            "wrb_class_probability": [[chosen, random.randint(20, 40)]]
+        }
+
     async def get_all_properties(self, lat: float, lon: float) -> dict[str, Any]:
         """
-        Fetch all soil properties for given coordinates.
+        Fetch all soil properties and classification for given coordinates.
         Supports MOCK_MODE for development when API is down.
         """
         result = {}
@@ -122,9 +156,12 @@ class SoilGridsService:
             # Generate mock data purely
             for prop in ALL_PROPERTIES:
                 result[prop] = self._generate_mock_data(prop)
+            # Add mock classification
+            result["wrb"] = self._generate_mock_classification()
             return result
         
         async with httpx.AsyncClient(timeout=self.timeout) as client:
+            # Fetch properties
             for prop in ALL_PROPERTIES:
                 try:
                     data = await self._fetch_property(client, lat, lon, prop)
@@ -133,8 +170,20 @@ class SoilGridsService:
                         if layers:
                             result[prop] = self._parse_property_data(layers[0])
                 except Exception as e:
-                    # Log error but continue with other properties
                     result[prop] = {"error": str(e)}
+            
+            # Fetch classification
+            try:
+                class_data = await self._fetch_classification(client, lat, lon)
+                if class_data:
+                    result["wrb"] = {
+                        "name": "wrb",
+                        "unit": "class",
+                        "type": class_data.get("wrb_class_name"),
+                        "probabilities": class_data.get("wrb_class_probability")
+                    }
+            except Exception as e:
+                result["wrb"] = {"error": str(e)}
         
         return result
     
